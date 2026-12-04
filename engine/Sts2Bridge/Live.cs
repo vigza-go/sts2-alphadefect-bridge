@@ -251,6 +251,8 @@ internal sealed class LiveSessionDriver
         _statusNote = null;
 
         var poll = PollDecisionOrAutoStep(state, out var autoStep, out string? autoDesc, out bool canExecuteNow);
+        if (poll == null && autoStep == null && _statusNote == null)
+            LogGapOnce($"空决策: room={state.CurrentRoom?.GetType().Name}, mapOpen={NMapScreen.Instance?.IsOpen}, eventUi={NEventRoom.Instance != null}, customNode={NEventRoom.Instance?.CustomEventNode?.GetType().Name}, runEvent={NRun.Instance?.EventRoom?.GetType().Name}, overlay={NOverlayStack.Instance?.Peek()?.GetType().Name}");
         if (poll == null && autoStep != null)
         {
             _currentSignature = null;
