@@ -641,7 +641,7 @@ internal sealed class LiveSessionDriver
             case RestSiteRoom restRoom:
                 return BuildRestDecision(me, restRoom, out autoStep, out autoDesc);
 
-            case MerchantRoom shopRoom when !_roomLeft:
+            case MerchantRoom shopRoom:
             {
                 var sd = BuildShopDecision(me, shopRoom);
                 if (sd == null)
@@ -1562,6 +1562,13 @@ internal sealed class LiveSessionDriver
 #if STS2_V0111
         var inv = shopRoom.GetLocalInventory();
 #else
+        // _roomLeft 是"已经点了离开"的本地标记；若界面还在，说明那次点击没生效，重置它
+        if (_roomLeft)
+        {
+            _roomLeft = false;
+            LogGapOnce("商店: _roomLeft 残留已重置");
+        }
+
         var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
 #endif
         if (inv == null)
