@@ -1221,9 +1221,9 @@ internal sealed class LiveSessionDriver
         // is ALREADY true on dialogue line 0! We MUST inspect IsDialogueOnLastLine + _dialogueHitbox instead.
         if (layout is NAncientEventLayout ancientLayout)
         {
-            bool hasDialogue = AncientDialogueField?.GetValue(ancientLayout) is System.Collections.ICollection col && col.Count > 0;
-            bool onLastLine = !hasDialogue || (AncientLastLineProp?.GetValue(ancientLayout) is true);
-            var hitbox = AncientDialogueHitboxField?.GetValue(ancientLayout) as NClickableControl;
+            bool hasDialogue = SafeGet(AncientDialogueField, ancientLayout) is System.Collections.ICollection col && col.Count > 0;
+            bool onLastLine = !hasDialogue || (SafeGet(AncientLastLineProp, ancientLayout) is true);
+            var hitbox = SafeGet(AncientDialogueHitboxField, ancientLayout) as NClickableControl;
             bool hitboxActive = hitbox != null && hitbox.IsVisibleInTree() && hitbox.IsEnabled;
 
             if (hitboxActive)
@@ -1362,6 +1362,26 @@ internal sealed class LiveSessionDriver
         }
         catch
         {
+            return null;
+        }
+    }
+
+    /// <summary>反射取值；类型不匹配（TargetException）等一律吞掉并记一次日志，避免整帧 tick 失败。</summary>
+    static object? SafeGet(MemberInfo? m, object? target)
+    {
+        if (m == null || target == null) return null;
+        try
+        {
+            return m switch
+            {
+                FieldInfo f => f.GetValue(target),
+                PropertyInfo p => p.GetValue(target),
+                _ => null,
+            };
+        }
+        catch (Exception e)
+        {
+            LogGapOnce($"反射取值失败 {m.DeclaringType?.Name}.{m.Name} on {target.GetType().Name}: {e.GetType().Name}");
             return null;
         }
     }
