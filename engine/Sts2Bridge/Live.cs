@@ -495,7 +495,10 @@ internal sealed class LiveSessionDriver
         canExecuteNow = true;
 
         if (RunManager.Instance.ActionExecutor is { IsRunning: true })
+        {
+            LogGapOnce($"空决策: ActionExecutor 仍在执行 (room={s.CurrentRoom?.GetType().Name})");
             return null;
+        }
 
         var me = s.Players[0];
 
@@ -581,6 +584,7 @@ internal sealed class LiveSessionDriver
                     return BuildCrystalSphereDecision(sphereScreen, out autoStep, out autoDesc);
                 default:
                     _statusNote = "等待当前弹窗关闭...";
+                    LogGapOnce($"空决策: 未识别的弹窗 {topOverlay.GetType().Name} (room={s.CurrentRoom?.GetType().Name})");
                     return null;
             }
         }
@@ -594,7 +598,10 @@ internal sealed class LiveSessionDriver
             return BuildCombatDecision(me);
 
         if (CombatManager.Instance.IsStarting || CombatManager.Instance.IsOverOrEnding)
+        {
+            LogGapOnce($"空决策: 战斗过渡中 (starting={CombatManager.Instance.IsStarting}, ending={CombatManager.Instance.IsOverOrEnding})");
             return null;
+        }
 
         // Track room changes
         if (!ReferenceEquals(s.CurrentRoom, _room))
@@ -1340,7 +1347,7 @@ internal sealed class LiveSessionDriver
         }
     }
 
-    static ulong _eventGapLoggedMs;
+    static readonly Dictionary<string, ulong> _gapLoggedAt = new();
 
     /// <summary>先古之民（AncientEventModel）不经 EventSynchronizer，退回 NEventRoom 的 _event 字段。</summary>
     static EventModel? TryGetEventFromRoomUi()
@@ -1359,8 +1366,9 @@ internal sealed class LiveSessionDriver
     static void LogGapOnce(string msg)
     {
         ulong now = Time.GetTicksMsec();
-        if (now - _eventGapLoggedMs < 4000) return;
-        _eventGapLoggedMs = now;
+        if (_gapLoggedAt.TryGetValue(msg, out ulong t) && now - t < 4000) return;
+        if (_gapLoggedAt.Count > 64) _gapLoggedAt.Clear();
+        _gapLoggedAt[msg] = now;
         BridgeLog.Warn(msg);
     }
 
