@@ -115,6 +115,8 @@ internal sealed class LiveSessionDriver
     static readonly FieldInfo? AncientDialogueHitboxField = AccessTools.Field(typeof(NAncientEventLayout), "_dialogueHitbox");
     static readonly FieldInfo? AncientDialogueField = AccessTools.Field(typeof(NAncientEventLayout), "_dialogue");
     static readonly PropertyInfo? AncientLastLineProp = AccessTools.Property(typeof(NAncientEventLayout), "IsDialogueOnLastLine");
+    // 先古之民（AncientEventModel）不经 EventSynchronizer，GetLocalEvent() 返回 null，退回读房间的 _event 字段
+    static readonly FieldInfo? EventRoomEventField = AccessTools.Field(typeof(NEventRoom), "_event");
     static readonly PropertyInfo? CombatEventStartedProp = AccessTools.Property(typeof(NCombatEventLayout), "HasCombatStarted");
     static readonly Type? ModalContainerType = AccessTools.TypeByName("MegaCrit.Sts2.Core.Nodes.CommonUi.NModalContainer")
         ?? AccessTools.TypeByName("MegaCrit.Sts2.Core.Nodes.Screens.Modals.NModalContainer");
@@ -615,8 +617,12 @@ internal sealed class LiveSessionDriver
 
             case EventRoom:
             {
-                var ev = TryGetLocalEvent();
-                if (ev == null) return null;
+                var ev = TryGetLocalEvent() ?? TryGetEventFromRoomUi();
+                if (ev == null)
+                {
+                    LogGapOnce("EventRoom 但取不到 EventModel");
+                    return null;
+                }
                 if (IsEventOptionTaskRunning())
                 {
                     _statusNote = "正在结算事件效果...";
@@ -630,11 +636,16 @@ internal sealed class LiveSessionDriver
                 return BuildEventDecision(me, ev, out autoStep, out autoDesc, out canExecuteNow);
             }
 
-            case RestSiteRoom:
-                return BuildRestDecision(me, out autoStep, out autoDesc);
+            case RestSiteRoom restRoom:
+                return BuildRestDecision(me, restRoom, out autoStep, out autoDesc);
 
             case MerchantRoom shopRoom when !_roomLeft:
-                return BuildShopDecision(me, shopRoom);
+            {
+                var sd = BuildShopDecision(me, shopRoom);
+                if (sd == null)
+                    LogGapOnce($"商店取不到库存 (roomUi={NMerchantRoom.Instance != null}, gold={me.Gold}, floor={s.TotalFloor})");
+                return sd;
+            }
 
             case TreasureRoom treasureRoom:
                 return BuildTreasureDecision(me, treasureRoom, out autoStep, out autoDesc);
@@ -1262,7 +1273,13 @@ internal sealed class LiveSessionDriver
         }
 
         var d = new Decision(DecisionKind.Event) { Context = ev.Id.Entry };
-        var opts = ev.CurrentOptions;
+        // 先古之民（AncientChoiceInfo 走 RelicOption）在部分版本里 CurrentOptions 是空的，
+        // 但界面按钮本身带着同一个 EventOption，用它兜底，顺序与界面一致。
+        IReadOnlyList<EventOption> opts = ev.CurrentOptions.Count > 0
+            ? ev.CurrentOptions
+            : buttons.Select(b => b.Option).Where(o => o != null).Select(o => o!).Distinct().ToList();
+        if (ev.CurrentOptions.Count == 0)
+            LogGapOnce($"事件选项来自界面按钮 (layout={layout?.GetType().Name}, buttons={buttons.Count}, event={ev.Id.Entry})");
         for (int i = 0; i < opts.Count; i++)
         {
             if (opts[i].IsLocked || ExcludedEventOptions.Contains(opts[i].TextKey)) continue;
@@ -1319,6 +1336,30 @@ internal sealed class LiveSessionDriver
         {
             return null;
         }
+    }
+
+    static ulong _eventGapLoggedMs;
+
+    /// <summary>先古之民（AncientEventModel）不经 EventSynchronizer，退回 NEventRoom 的 _event 字段。</summary>
+    static EventModel? TryGetEventFromRoomUi()
+    {
+        try
+        {
+            if (NEventRoom.Instance is not { } room || EventRoomEventField == null) return null;
+            return EventRoomEventField.GetValue(room) as EventModel;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    static void LogGapOnce(string msg)
+    {
+        ulong now = Time.GetTicksMsec();
+        if (now - _eventGapLoggedMs < 4000) return;
+        _eventGapLoggedMs = now;
+        BridgeLog.Warn(msg);
     }
 
     bool IsEventOptionTaskRunning()
@@ -1437,7 +1478,7 @@ internal sealed class LiveSessionDriver
         return null;
     }
 
-    Decision? BuildRestDecision(Player me, out Func<Task>? autoStep, out string? autoDesc)
+    Decision? BuildRestDecision(Player me, RestSiteRoom restRoom, out Func<Task>? autoStep, out string? autoDesc)
     {
         autoStep = null;
         autoDesc = null;
@@ -1453,7 +1494,10 @@ internal sealed class LiveSessionDriver
         }
 
         var sync = RunManager.Instance.RestSiteSynchronizer;
-        var opts = sync.GetLocalOptions();
+        // 单人：RestSiteSynchronizer 不维护本地选项（多人同步用），优先读房间自己的 Options
+        var opts = restRoom.Options is { Count: > 0 } roomOpts ? roomOpts : sync.GetLocalOptions();
+        if (opts is not { Count: > 0 })
+            LogGapOnce($"篝火: 没有可选项目 (room={restRoom.Options?.Count}, sync={sync.GetLocalOptions()?.Count})");
         var d = new Decision(DecisionKind.RestSite);
         bool canSmith = opts.Any(o => o is SmithRestSiteOption && o.IsEnabled && !_failed.Contains(o));
 
@@ -1508,13 +1552,38 @@ internal sealed class LiveSessionDriver
 
     Decision? BuildShopDecision(Player me, MerchantRoom shopRoom)
     {
-        if (NMerchantRoom.Instance is not { } shopUi) return null;
+        if (NMerchantRoom.Instance is not { } shopUi)
+        {
+            LogGapOnce("商店: NMerchantRoom.Instance 为空");
+            return null;
+        }
 #if STS2_V0111
         var inv = shopRoom.GetLocalInventory();
 #else
         var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
 #endif
-        if (inv == null) return null;
+        if (inv == null)
+        {
+            // 单人：MerchantSynchronizer 不维护本地库存（它是多人同步用），退回界面槽位
+            var uiEntries = shopUi.Inventory?.GetAllSlots()
+                .Select(sl => sl.Entry).Where(e => e != null).Select(e => e!).ToList();
+            if (uiEntries is not { Count: > 0 })
+            {
+                LogGapOnce("商店: synchronizer 与界面都没有库存");
+                return null;
+            }
+            LogGapOnce($"商店库存来自界面槽位 (n={uiEntries.Count}, gold={me.Gold})");
+            var dUi = new Decision(DecisionKind.Shop) { Context = $"Gold {me.Gold}" };
+            AddShopEntries(dUi, me, uiEntries, null, shopUi.Inventory);
+            dUi.Add(ActionKind.Leave, "离开商店", () =>
+            {
+                _roomLeft = true;
+                if (shopUi.ProceedButton is { IsEnabled: true } pb) pb.ForceClick();
+                return Task.CompletedTask;
+            });
+            AddPotionActions(me, dUi, shopInventoryUi: shopUi.Inventory);
+            return dUi;
+        }
 
         if (!_shopInitialized)
         {
@@ -1524,7 +1593,7 @@ internal sealed class LiveSessionDriver
         }
 
         var d = new Decision(DecisionKind.Shop) { Context = $"Gold {me.Gold}" };
-        AddShopEntries(d, inv, shopUi.Inventory);
+        AddShopEntries(d, me, inv.AllEntries, inv, shopUi.Inventory);
 
         d.Add(ActionKind.Leave, "离开商店", () =>
         {
@@ -1551,7 +1620,7 @@ internal sealed class LiveSessionDriver
         if (inv == null) return null;
 
         var d = new Decision(DecisionKind.Shop) { Context = $"Fake Merchant Gold {me.Gold}" };
-        AddShopEntries(d, inv, fmUi?.Inventory);
+        AddShopEntries(d, me, inv.AllEntries, inv, fmUi?.Inventory);
         d.Add(ActionKind.Leave, "离开假商人", () =>
         {
             _roomLeft = true;
@@ -1563,14 +1632,14 @@ internal sealed class LiveSessionDriver
         return d;
     }
 
-    void AddShopEntries(Decision d, MerchantInventory inv, NMerchantInventory? uiInv)
+    void AddShopEntries(Decision d, Player me, IEnumerable<MerchantEntry> entries, MerchantInventory? inv, NMerchantInventory? uiInv)
     {
-        foreach (MerchantEntry e in inv.AllEntries)
+        foreach (MerchantEntry e in entries)
         {
             if (e.IsStocked && !e.EnoughGold && !_failed.Contains(e) && e is not MerchantCardRemovalEntry { Used: true })
                 d.Locked.Add((EntryObject(e), e.Cost));
             if (!e.IsStocked || !e.EnoughGold || _failed.Contains(e)) continue;
-            if (e is MerchantPotionEntry && !inv.Player.HasOpenPotionSlots) continue;
+            if (e is MerchantPotionEntry && !me.HasOpenPotionSlots) continue;
             if (e is MerchantCardRemovalEntry { Used: true }) continue;
 
             var entry = e;
@@ -1588,6 +1657,7 @@ internal sealed class LiveSessionDriver
                         return;
                     }
                 }
+                if (inv == null) return;   // 只有界面槽位时，买不了就原样保留，不算失败
 #if STS2_V0111
                 bool ok = await entry.OnTryPurchaseWrapper(inv);
                 if (ok && entry is MerchantCardRemovalEntry) uiInv?.OnCardRemovalUsed();
@@ -1635,6 +1705,7 @@ internal sealed class LiveSessionDriver
         var relics = sync.CurrentRelics;
         if (relics == null || relics.Count == 0)
         {
+            LogGapOnce($"宝箱: synchronizer 无遗物 (opened={opened})");
             if (trUi.ProceedButton is { IsEnabled: true } pbEmpty && pbEmpty.IsVisibleInTree())
             {
                 _relicDecided = true;
