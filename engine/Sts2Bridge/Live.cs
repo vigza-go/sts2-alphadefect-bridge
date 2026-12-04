@@ -1175,7 +1175,9 @@ internal sealed class LiveSessionDriver
         if (NEventRoom.Instance is not { } er) return null;
 
         var layout = er.Layout;
-        if (layout != null && CombatEventStartedProp?.GetValue(layout) is true)
+        // HasCombatStarted 声明在 NCombatEventLayout 上；先古之民的 layout 是另一个类型，
+        // 直接 GetValue 会抛 TargetException 并让整帧 tick 失败。
+        if (layout is NCombatEventLayout combatLayout && SafeGet(CombatEventStartedProp, combatLayout) is true)
             return null;
 
         ulong now = Time.GetTicksMsec();
