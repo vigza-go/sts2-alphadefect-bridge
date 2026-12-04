@@ -597,9 +597,12 @@ internal sealed class LiveSessionDriver
         if (CombatManager.Instance.IsInProgress)
             return BuildCombatDecision(me);
 
-        if (CombatManager.Instance.IsStarting || CombatManager.Instance.IsOverOrEnding)
+        // IsOverOrEnding 在战斗结束后不会及时复位，残留 true 会把非战斗房间（商店/事件/篝火/宝箱）
+        // 的决策全部挡掉；它只对战斗房间有意义，所以限定在 CombatRoom 内。
+        bool inCombatRoom = s.CurrentRoom is CombatRoom;
+        if (CombatManager.Instance.IsStarting || (inCombatRoom && CombatManager.Instance.IsOverOrEnding))
         {
-            LogGapOnce($"空决策: 战斗过渡中 (starting={CombatManager.Instance.IsStarting}, ending={CombatManager.Instance.IsOverOrEnding})");
+            LogGapOnce($"空决策: 战斗过渡中 (starting={CombatManager.Instance.IsStarting}, ending={CombatManager.Instance.IsOverOrEnding}, room={s.CurrentRoom?.GetType().Name})");
             return null;
         }
 
