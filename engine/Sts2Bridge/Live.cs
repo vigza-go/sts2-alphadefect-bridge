@@ -1622,7 +1622,10 @@ internal sealed class LiveSessionDriver
             LogGapOnce("商店: _roomLeft 残留已重置");
         }
 
-        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
+        // 单人局 MerchantSynchronizer 不维护本地库存（多人同步用）；界面上的 NMerchantInventory.Inventory
+        // 才是本地 MerchantInventory 模型，购买 API 必须用它。
+        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory()
+                  ?? shopUi.Inventory?.Inventory;
 #endif
         if (inv != null && !_shopInitialized)
         {
@@ -1724,26 +1727,24 @@ internal sealed class LiveSessionDriver
                     BridgeLog.Warn($"商店: 购买「{label}」重试 {tries} 次未生效，已跳过");
                     return;
                 }
-                if (uiInv != null)
+                if (inv != null)
                 {
-                    if (!uiInv.IsOpen) uiInv.Open();
-                    var slot = uiInv.GetAllSlots().FirstOrDefault(s => ReferenceEquals(s.Entry, entry));
-                    if (slot != null)
+                    LogGapOnce($"商店购买「{label}」走本地库存 API gold={me.Gold}");
+                    bool bought = await entry.OnTryPurchaseUnsynchronized(inv);
+                    if (bought)
                     {
-                        slot.Hitbox.ForceClick();
+                        if (entry is MerchantCardRemovalEntry) uiInv?.OnCardRemovalUsed();
                         _failed.Clear();
                         return;
                     }
                 }
-                if (inv == null) return;   // 只有界面槽位时，买不了就原样保留，不算失败
-#if STS2_V0111
-                bool ok = await entry.OnTryPurchaseWrapper(inv);
-                if (ok && entry is MerchantCardRemovalEntry) uiInv?.OnCardRemovalUsed();
-#else
-                bool ok = await entry.OnTryPurchaseUnsynchronized(inv);
-#endif
-                if (ok) _failed.Clear();
-                else _failed.Add(entry);
+                if (uiInv != null)
+                {
+                    if (!uiInv.IsOpen) uiInv.Open();
+                    var slot = uiInv.GetAllSlots().FirstOrDefault(s => ReferenceEquals(s.Entry, entry));
+                    if (slot != null) slot.Hitbox.ForceClick();
+                }
+                _failed.Add(entry);
             }, a: EntryObject(e), f0: e.Cost);
         }
     }
