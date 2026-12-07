@@ -1616,16 +1616,9 @@ internal sealed class LiveSessionDriver
 #if STS2_V0111
         var inv = shopRoom.GetLocalInventory();
 #else
-        // _roomLeft 是"已经点了离开"的本地标记；若界面还在，说明那次点击没生效，重置它
-        if (_roomLeft)
-        {
-            _roomLeft = false;
-            LogGapOnce("商店: _roomLeft 残留已重置");
-        }
-
         // 正解：GetLocalInventory() 在单人局返回 null，要按玩家取库存（GetInventoryFor）；
         // 购买走官方单人入口 PurchaseLocalEntry，它内部会扣钱、刷新货架并广播事件。
-        var inv = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(me)
+        var inv = RunManager.Instance.MerchantSynchronizer?.GetInventoryFor(me)
                   ?? shopUi.Inventory?.Inventory;
 #endif
         if (inv != null && !_shopInitialized)
@@ -1660,9 +1653,9 @@ internal sealed class LiveSessionDriver
         d.Add(ActionKind.Leave, "离开商店", () =>
         {
             // 货架展开时右下没有"前进"按钮，必须先点左上角返回箭头收起货架
-            if (shopUi.Inventory is { IsOpen: true } invUi)
+            if (shopUi.Inventory is { IsOpen: true } invUi && SafeGet(MerchantBackButtonField, invUi) is Node back)
             {
-                ClickNode(SafeGet(MerchantBackButtonField, invUi) as Node);
+                ClickNode(back);
                 return Task.CompletedTask;
             }
             if (shopUi.ProceedButton is { IsEnabled: true } pb && pb.IsVisibleInTree())
@@ -1719,19 +1712,21 @@ internal sealed class LiveSessionDriver
             string label = BridgeLocalize.ShopBuy(e);
             d.Add(ActionKind.Buy, label, async () =>
             {
-                // 熔断：同一个商品连续执行 4 次仍未从货架消失，说明本期版本买不成，标失败不再重试。
+                // 节奏冷却：购买后库存刷新/动画需要时间，否则同一件会被连续重复点。
+                // 必须在计数之前返回，否则单步连点会把重试次数白吃掉。
+                ulong nowMs = Time.GetTicksMsec();
+                if (nowMs - _lastShopActionMs < 350) return;
+                _lastShopActionMs = nowMs;
+
+                // 熔断：同一个商品连续执行 5 次仍未从货架消失，说明确实买不成，标失败不再重试。
                 int tries = _shopTries.TryGetValue(entry, out int t) ? t + 1 : 1;
                 _shopTries[entry] = tries;
-                if (tries > 4)
+                if (tries > 5)
                 {
                     _failed.Add(entry);
                     BridgeLog.Warn($"商店: 购买「{label}」重试 {tries} 次未生效，已跳过");
                     return;
                 }
-                // 节奏冷却：点击后的库存刷新、动画需要时间，否则同一件会被连续重复点
-                ulong nowMs = Time.GetTicksMsec();
-                if (nowMs - _lastShopActionMs < 350) return;
-                _lastShopActionMs = nowMs;
 
                 int goldBefore = me.Gold;
                 bool removedBefore = entry is MerchantCardRemovalEntry { Used: true };
