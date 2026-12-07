@@ -1373,6 +1373,7 @@ internal sealed class LiveSessionDriver
         }
     }
     readonly Dictionary<MerchantEntry, int> _shopTries = new();
+    ulong _lastShopActionMs;
 
     /// <summary>先古之民（AncientEventModel）不经 EventSynchronizer，退回 NEventRoom 的 _event 字段。</summary>
     static EventModel? TryGetEventFromRoomUi()
@@ -1727,16 +1728,26 @@ internal sealed class LiveSessionDriver
                     BridgeLog.Warn($"商店: 购买「{label}」重试 {tries} 次未生效，已跳过");
                     return;
                 }
+                // 节奏冷却：点击后的库存刷新、动画需要时间，否则同一件会被连续重复点
+                ulong nowMs = Time.GetTicksMsec();
+                if (nowMs - _lastShopActionMs < 350) return;
+                _lastShopActionMs = nowMs;
+
+                int goldBefore = me.Gold;
+                bool removedBefore = entry is MerchantCardRemovalEntry { Used: true };
                 if (inv != null)
                 {
-                    LogGapOnce($"商店购买「{label}」走本地库存 API gold={me.Gold}");
                     bool bought = await entry.OnTryPurchaseUnsynchronized(inv);
-                    if (bought)
+                    bool tookEffect = entry is MerchantCardRemovalEntry { Used: true } && !removedBefore
+                                   || me.Gold < goldBefore;
+                    if (bought && tookEffect)
                     {
                         if (entry is MerchantCardRemovalEntry) uiInv?.OnCardRemovalUsed();
                         _failed.Clear();
                         return;
                     }
+                    if (bought)
+                        LogGapOnce($"商店购买「{label}」返回成功但金币未变 (gold={me.Gold})");
                 }
                 if (uiInv != null)
                 {
