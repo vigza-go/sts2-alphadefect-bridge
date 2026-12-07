@@ -611,6 +611,7 @@ internal sealed class LiveSessionDriver
         {
             _room = s.CurrentRoom;
             _roomLeft = _restChosen = _relicDecided = _shopInitialized = false;
+            _shopTries.Clear();
             _ancientLastLineSinceMs = 0;
             _ancientNoHitboxSinceMs = 0;
             _eventButtonsSeenSinceMs = 0;
@@ -1353,6 +1354,7 @@ internal sealed class LiveSessionDriver
     }
 
     static readonly Dictionary<string, ulong> _gapLoggedAt = new();
+    readonly Dictionary<MerchantEntry, int> _shopTries = new();
 
     /// <summary>先古之民（AncientEventModel）不经 EventSynchronizer，退回 NEventRoom 的 _event 字段。</summary>
     static EventModel? TryGetEventFromRoomUi()
@@ -1604,38 +1606,34 @@ internal sealed class LiveSessionDriver
 
         var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory();
 #endif
-        if (inv == null)
-        {
-            // 单人：MerchantSynchronizer 不维护本地库存（它是多人同步用），退回界面槽位
-            var uiEntries = shopUi.Inventory?.GetAllSlots()
-                .Select(sl => sl.Entry).Where(e => e != null).Select(e => e!).ToList();
-            if (uiEntries is not { Count: > 0 })
-            {
-                LogGapOnce("商店: synchronizer 与界面都没有库存");
-                return null;
-            }
-            LogGapOnce($"商店库存来自界面槽位 (n={uiEntries.Count}, gold={me.Gold})");
-            var dUi = new Decision(DecisionKind.Shop) { Context = $"Gold {me.Gold}" };
-            AddShopEntries(dUi, me, uiEntries, null, shopUi.Inventory);
-            dUi.Add(ActionKind.Leave, "离开商店", () =>
-            {
-                _roomLeft = true;
-                if (shopUi.ProceedButton is { IsEnabled: true } pb) pb.ForceClick();
-                return Task.CompletedTask;
-            });
-            AddPotionActions(me, dUi, shopInventoryUi: shopUi.Inventory);
-            return dUi;
-        }
-
-        if (!_shopInitialized)
+        if (inv != null && !_shopInitialized)
         {
             _shopInitialized = true;
             if (inv.CardRemovalEntry is { } cre && !Hook.ShouldAllowMerchantCardRemoval(me.RunState, me))
                 cre.SetUsed();
         }
 
+        // 界面槽位优先：只有它的 Entry 与 NMerchantSlot 是同一批对象，购买时才能 ReferenceEquals 命中并点击。
+        // inv.AllEntries 在单人下与界面不是同一批实例，只能作为回退。
+        var uiSlots = shopUi.Inventory?.GetAllSlots().ToList();
+        List<MerchantEntry> entries;
+        if (uiSlots is { Count: > 0 })
+            entries = uiSlots.Select(sl => sl.Entry).Where(e => e != null).Select(e => e!).ToList();
+        else if (inv != null)
+            entries = inv.AllEntries.ToList();
+        else
+        {
+            LogGapOnce("商店: synchronizer 与界面都没有库存");
+            return null;
+        }
+        if (entries.Count == 0)
+        {
+            LogGapOnce("商店: 库存为空");
+            return null;
+        }
+
         var d = new Decision(DecisionKind.Shop) { Context = $"Gold {me.Gold}" };
-        AddShopEntries(d, me, inv.AllEntries, inv, shopUi.Inventory);
+        AddShopEntries(d, me, entries, inv, shopUi.Inventory);
 
         d.Add(ActionKind.Leave, "离开商店", () =>
         {
@@ -1645,10 +1643,10 @@ internal sealed class LiveSessionDriver
         });
 
         AddPotionActions(me, d, shopInventoryUi: shopUi.Inventory);
-        if (!me.HasOpenPotionSlots && inv.AllEntries.Any(e => e is MerchantPotionEntry && e.IsStocked && e.EnoughGold && !_failed.Contains(e)))
+        if (!me.HasOpenPotionSlots && inv?.AllEntries.Any(e => e is MerchantPotionEntry && e.IsStocked && e.EnoughGold && !_failed.Contains(e)) == true)
             AddPotionDiscards(me, d);
         if (!me.HasOpenPotionSlots)
-            foreach (var e in inv.AllEntries)
+            foreach (var e in inv?.AllEntries ?? entries)
                 if (e is MerchantPotionEntry { Model: { } p } && e.IsStocked)
                     d.Shown.Add((p, Zone.Offer, e.Cost));
 
@@ -1688,6 +1686,15 @@ internal sealed class LiveSessionDriver
             string label = BridgeLocalize.ShopBuy(e);
             d.Add(ActionKind.Buy, label, async () =>
             {
+                // 熔断：同一个商品连续执行 4 次仍未从货架消失，说明本期版本买不成，标失败不再重试。
+                int tries = _shopTries.TryGetValue(entry, out int t) ? t + 1 : 1;
+                _shopTries[entry] = tries;
+                if (tries > 4)
+                {
+                    _failed.Add(entry);
+                    BridgeLog.Warn($"商店: 购买「{label}」重试 {tries} 次未生效，已跳过");
+                    return;
+                }
                 if (uiInv != null)
                 {
                     if (!uiInv.IsOpen) uiInv.Open();
