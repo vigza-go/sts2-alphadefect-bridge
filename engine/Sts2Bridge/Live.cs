@@ -1623,9 +1623,9 @@ internal sealed class LiveSessionDriver
             LogGapOnce("商店: _roomLeft 残留已重置");
         }
 
-        // 单人局 MerchantSynchronizer 不维护本地库存（多人同步用）；界面上的 NMerchantInventory.Inventory
-        // 才是本地 MerchantInventory 模型，购买 API 必须用它。
-        var inv = RunManager.Instance.MerchantSynchronizer.GetLocalInventory()
+        // 正解：GetLocalInventory() 在单人局返回 null，要按玩家取库存（GetInventoryFor）；
+        // 购买走官方单人入口 PurchaseLocalEntry，它内部会扣钱、刷新货架并广播事件。
+        var inv = RunManager.Instance.MerchantSynchronizer.GetInventoryFor(me)
                   ?? shopUi.Inventory?.Inventory;
 #endif
         if (inv != null && !_shopInitialized)
@@ -1735,26 +1735,16 @@ internal sealed class LiveSessionDriver
 
                 int goldBefore = me.Gold;
                 bool removedBefore = entry is MerchantCardRemovalEntry { Used: true };
-                if (inv != null)
+                await RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry);
+                bool tookEffect = (entry is MerchantCardRemovalEntry { Used: true } && !removedBefore)
+                               || me.Gold < goldBefore
+                               || !entry.IsStocked;
+                if (tookEffect)
                 {
-                    bool bought = await entry.OnTryPurchaseUnsynchronized(inv);
-                    bool tookEffect = entry is MerchantCardRemovalEntry { Used: true } && !removedBefore
-                                   || me.Gold < goldBefore;
-                    if (bought && tookEffect)
-                    {
-                        if (entry is MerchantCardRemovalEntry) uiInv?.OnCardRemovalUsed();
-                        _failed.Clear();
-                        return;
-                    }
-                    if (bought)
-                        LogGapOnce($"商店购买「{label}」返回成功但金币未变 (gold={me.Gold})");
+                    _failed.Clear();
+                    return;
                 }
-                if (uiInv != null)
-                {
-                    if (!uiInv.IsOpen) uiInv.Open();
-                    var slot = uiInv.GetAllSlots().FirstOrDefault(s => ReferenceEquals(s.Entry, entry));
-                    if (slot != null) slot.Hitbox.ForceClick();
-                }
+                LogGapOnce($"商店购买「{label}」未生效 (gold {goldBefore}->{me.Gold}, stocked={entry.IsStocked})");
                 _failed.Add(entry);
             }, a: EntryObject(e), f0: e.Cost);
         }
