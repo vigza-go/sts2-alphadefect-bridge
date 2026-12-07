@@ -1290,10 +1290,10 @@ internal sealed class LiveSessionDriver
         var d = new Decision(DecisionKind.Event) { Context = ev.Id.Entry };
         // 先古之民（AncientChoiceInfo 走 RelicOption）在部分版本里 CurrentOptions 是空的，
         // 但界面按钮本身带着同一个 EventOption，用它兜底，顺序与界面一致。
-        IReadOnlyList<EventOption> opts = ev.CurrentOptions.Count > 0
-            ? ev.CurrentOptions
+        IReadOnlyList<EventOption> opts = ev.CurrentOptions is { Count: > 0 } currentOptions
+            ? currentOptions
             : buttons.Select(b => b.Option).Where(o => o != null).Select(o => o!).Distinct().ToList();
-        if (ev.CurrentOptions.Count == 0)
+        if (ev.CurrentOptions is not { Count: > 0 })
             LogGapOnce($"事件选项来自界面按钮 (layout={layout?.GetType().Name}, buttons={buttons.Count}, event={ev.Id.Entry})");
         for (int i = 0; i < opts.Count; i++)
         {
@@ -1551,13 +1551,14 @@ internal sealed class LiveSessionDriver
 
         var sync = RunManager.Instance.RestSiteSynchronizer;
         // 单人：RestSiteSynchronizer 不维护本地选项（多人同步用），优先读房间自己的 Options
-        var opts = restRoom.Options is { Count: > 0 } roomOpts ? roomOpts : sync.GetLocalOptions();
+        var opts = restRoom.Options is { Count: > 0 } roomOpts ? roomOpts : sync?.GetLocalOptions();
+        // opts 可能为 null：下面的 Any/Count 会直接 NRE，先把空值挡掉；没有项目时仍要能“离开休息处”
         if (opts is not { Count: > 0 })
-            LogGapOnce($"篝火: 没有可选项目 (room={restRoom.Options?.Count}, sync={sync.GetLocalOptions()?.Count})");
+            LogGapOnce($"篝火: 没有可选项目 (room={restRoom.Options?.Count}, sync={sync?.GetLocalOptions()?.Count})");
         var d = new Decision(DecisionKind.RestSite);
-        bool canSmith = opts.Any(o => o is SmithRestSiteOption && o.IsEnabled && !_failed.Contains(o));
+        bool canSmith = opts?.Any(o => o is SmithRestSiteOption && o.IsEnabled && !_failed.Contains(o)) == true;
 
-        for (int i = 0; i < opts.Count; i++)
+        for (int i = 0; i < (opts?.Count ?? 0); i++)
         {
             if (!opts[i].IsEnabled || _failed.Contains(opts[i])) continue;
             if (opts[i] is HealRestSiteOption && canSmith && RunSession.RestHealInfo(me) is { actual: 0, extra: 0 }) continue;
@@ -1568,7 +1569,7 @@ internal sealed class LiveSessionDriver
                 if (restUi.GetButtonForOption(opt) is { IsEnabled: true } btn)
                     btn.ForceClick();
                 else
-                    sync.ChooseLocalOption(k);
+                    _ = sync?.ChooseLocalOption(k);
                 return Task.CompletedTask;
             }, a: opt);
         }
@@ -1628,14 +1629,13 @@ internal sealed class LiveSessionDriver
                 cre.SetUsed();
         }
 
-        // 界面槽位优先：只有它的 Entry 与 NMerchantSlot 是同一批对象，购买时才能 ReferenceEquals 命中并点击。
-        // inv.AllEntries 在单人下与界面不是同一批实例，只能作为回退。
-        var uiSlots = shopUi.Inventory?.GetAllSlots().ToList();
+        // 购买走 PurchaseLocalEntry，操作的是库存里的 MerchantEntry，所以条目必须和 inv 同源，
+        // 否则会拿界面上的另一批实例去查一个不在库存里的对象。界面槽位只在拿不到 inv 时使用。
         List<MerchantEntry> entries;
-        if (uiSlots is { Count: > 0 })
-            entries = uiSlots.Select(sl => sl.Entry).Where(e => e != null).Select(e => e!).ToList();
-        else if (inv != null)
-            entries = inv.AllEntries.ToList();
+        if (inv?.AllEntries is { Count: > 0 } invEntries)
+            entries = invEntries.ToList();
+        else if (shopUi.Inventory?.GetAllSlots().Where(sl => sl.Entry != null).Select(sl => sl.Entry!) is { } uiEntries)
+            entries = uiEntries.ToList();
         else
         {
             LogGapOnce("商店: synchronizer 与界面都没有库存");
@@ -1686,7 +1686,7 @@ internal sealed class LiveSessionDriver
         if (inv == null) return null;
 
         var d = new Decision(DecisionKind.Shop) { Context = $"Fake Merchant Gold {me.Gold}" };
-        AddShopEntries(d, me, inv.AllEntries, inv, fmUi?.Inventory);
+        AddShopEntries(d, me, inv.AllEntries, inv, fmUi?.Inventory, viaSynchronizer: false);
         d.Add(ActionKind.Leave, "离开假商人", () =>
         {
             _roomLeft = true;
@@ -1698,7 +1698,9 @@ internal sealed class LiveSessionDriver
         return d;
     }
 
-    void AddShopEntries(Decision d, Player me, IEnumerable<MerchantEntry> entries, MerchantInventory? inv, NMerchantInventory? uiInv)
+    // viaSynchronizer: 真商店的购买要经 MerchantSynchronizer（会扣钱并广播）；
+    // 假商人是事件里的本地实体，不归 synchronizer 管，只能直接对 entry 调用。
+    void AddShopEntries(Decision d, Player me, IEnumerable<MerchantEntry> entries, MerchantInventory? inv, NMerchantInventory? uiInv, bool viaSynchronizer = true)
     {
         foreach (MerchantEntry e in entries)
         {
@@ -1730,7 +1732,10 @@ internal sealed class LiveSessionDriver
 
                 int goldBefore = me.Gold;
                 bool removedBefore = entry is MerchantCardRemovalEntry { Used: true };
-                await RunManager.Instance.MerchantSynchronizer.PurchaseLocalEntry(entry);
+                if (viaSynchronizer)
+                    await RunManager.Instance.MerchantSynchronizer!.PurchaseLocalEntry(entry);
+                else
+                    await entry.OnTryPurchaseUnsynchronized(inv);
                 bool tookEffect = (entry is MerchantCardRemovalEntry { Used: true } && !removedBefore)
                                || me.Gold < goldBefore
                                || !entry.IsStocked;
