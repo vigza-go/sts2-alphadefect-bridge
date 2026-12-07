@@ -1354,6 +1354,24 @@ internal sealed class LiveSessionDriver
     }
 
     static readonly Dictionary<string, ulong> _gapLoggedAt = new();
+    // 货架展开时右下没有"前进"，要先用左上角返回箭头关掉货架
+    static readonly FieldInfo? MerchantBackButtonField = AccessTools.Field(typeof(NMerchantInventory), "_backButton");
+
+    /// <summary>点一下控件：NClickableControl 走 ForceClick，其它类型反射调同名方法。</summary>
+    static void ClickNode(Node? node)
+    {
+        if (node == null) return;
+        if (node is NClickableControl cc) { cc.ForceClick(); return; }
+        try
+        {
+            node.GetType().GetMethod("ForceClick", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
+                ?.Invoke(node, null);
+        }
+        catch (Exception e)
+        {
+            LogGapOnce($"点击 {node.GetType().Name} 失败: {e.GetType().Name}");
+        }
+    }
     readonly Dictionary<MerchantEntry, int> _shopTries = new();
 
     /// <summary>先古之民（AncientEventModel）不经 EventSynchronizer，退回 NEventRoom 的 _event 字段。</summary>
@@ -1637,8 +1655,19 @@ internal sealed class LiveSessionDriver
 
         d.Add(ActionKind.Leave, "离开商店", () =>
         {
-            _roomLeft = true;
-            if (shopUi.ProceedButton is { IsEnabled: true } pb) pb.ForceClick();
+            // 货架展开时右下没有"前进"按钮，必须先点左上角返回箭头收起货架
+            if (shopUi.Inventory is { IsOpen: true } invUi)
+            {
+                ClickNode(SafeGet(MerchantBackButtonField, invUi) as Node);
+                return Task.CompletedTask;
+            }
+            if (shopUi.ProceedButton is { IsEnabled: true } pb && pb.IsVisibleInTree())
+            {
+                _roomLeft = true;
+                pb.ForceClick();
+                return Task.CompletedTask;
+            }
+            LogGapOnce("商店: 找不到可点的离开按钮（货架已关且前进不可用）");
             return Task.CompletedTask;
         });
 
